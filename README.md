@@ -133,6 +133,24 @@ Open <http://127.0.0.1:17890/panel> (the bare host also serves it):
 If `api_keys` is set, the panel's JSON API requires it (the page itself stays
 public so you can enter the key); the key is kept in `localStorage`.
 
+### Local setup page (17891) & detached service
+
+`setup_local.py` serves a local-only setup page on `127.0.0.1:17891` (one-click
+signup/login, WorkBuddy model sync, live points + daily check-in, account pool).
+`service.py` starts the gateway + setup page as detached background processes
+that survive closing the terminal / WorkBuddy:
+
+```bash
+python3 service.py start      # gateway (17890) + page (17891), opens the page
+python3 service.py status
+python3 service.py stop
+python3 service.py restart
+```
+
+The page header has stop/start/restart controls for the gateway. Upstream `429`
+is treated as transient throttling: short backoff (`rate_limit_cooldown_seconds`,
+default 10s) with `Retry-After` instead of a 300s account cooldown.
+
 ## Account identity (device fingerprint)
 
 At first login each account is given its own **device identity** and that

@@ -38,7 +38,9 @@ __all__ = ["AccountPool", "PoolError"]
 
 
 class PoolError(RuntimeError):
-    pass
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = float(retry_after or 0.0)
 
 
 class AccountPool:
@@ -284,18 +286,31 @@ class AccountPool:
     def usable(self, exclude: Sequence[str] = ()) -> List[Account]:
         now = time.time()
         return [a for a in self.accounts
-                if a.enabled and not a.in_cooldown and a.name not in exclude
+                if a.enabled and not a.in_cooldown and not a.rate_limited
+                and a.name not in exclude
                 and a.session_valid and a.available != 0]
 
     def acquire(self, exclude: Sequence[str] = ()) -> Account:
         """Return the next account to use (session guaranteed valid)."""
         candidates = self.usable(exclude)
         if not candidates:
-            # nothing healthy: give single-account setups a chance to self-heal
             all_enabled = [a for a in self.accounts if a.enabled and a.name not in exclude]
             if not all_enabled:
+                if any(a.enabled for a in self.accounts):
+                    raise PoolError("没有其他可用账号 / all accounts already tried")
                 raise PoolError("账号池里没有可用账号（accounts.json 为空或全部禁用）")
-            candidates = all_enabled
+            # upstream throttling (429) is transient: never hammer the upstream
+            # again while every enabled account is in its short backoff — let
+            # the caller answer 429 + Retry-After instead.
+            throttled = [a for a in all_enabled if a.rate_limited]
+            recoverable = [a for a in all_enabled if not a.rate_limited]
+            if not recoverable:
+                wait = max(1.0, min(a.rate_limit_until for a in throttled) - time.time())
+                raise PoolError(f"上游限流中，请 {int(wait)} 秒后重试 / upstream rate limited",
+                                retry_after=wait)
+            # session expired / auth cooldown: give single-account setups a
+            # chance to self-heal (re-login with the stored password)
+            candidates = recoverable
             self.log("没有健康账号，尝试对现有账号续期/重登")
 
         strategy = str(self.cfg.get("strategy") or "balance").lower()
@@ -321,7 +336,27 @@ class AccountPool:
             if acc.available is not None:
                 acc.available = max(0, int(acc.available) - int(points))
         acc.last_error = ""
+        acc.rate_limit_until = 0.0
         self.save()
+
+    def report_rate_limit(self, acc: Account, retry_after: float = 0.0,
+                          reason: str = "") -> float:
+        """Upstream said 429 (busy / throttled): short backoff, no long cooldown."""
+        default = float(self.cfg.get("rate_limit_cooldown_seconds") or 10)
+        seconds = retry_after if retry_after and retry_after > 0 else default
+        seconds = max(1.0, min(float(seconds), 120.0))
+        acc.rate_limit(seconds, reason or "HTTP 429 upstream busy")
+        self.log(f"账号 {acc.name} 被上游限流 HTTP 429 → 短暂退避 {seconds:.0f}s"
+                 f"（{acc.last_error[:120]}）")
+        self.save()
+        return seconds
+
+    def rate_limit_retry_after(self, exclude: Sequence[str] = ()) -> float:
+        """Seconds until at least one rate-limited enabled account is usable."""
+        now = time.time()
+        waits = [a.rate_limit_until - now for a in self.accounts
+                 if a.enabled and a.rate_limited and a.name not in exclude]
+        return max(1.0, min(waits)) if waits else 0.0
 
     def report_failure(self, acc: Account, status: int, reason: str = "") -> None:
         acc.failures += 1

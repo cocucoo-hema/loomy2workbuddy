@@ -112,6 +112,9 @@ class Account:
 
     # runtime state (never persisted)
     cooldown_until: float = 0.0
+    #: transient upstream throttling (HTTP 429) — short backoff, not an
+    #: account fault, so it is tracked separately from ``cooldown_until``
+    rate_limit_until: float = 0.0
     last_used: float = 0.0
     requests: int = 0
     points_used: int = 0
@@ -137,6 +140,16 @@ class Account:
     def cooldown(self, seconds: float, reason: str = "") -> None:
         self.cooldown_until = time.time() + max(1.0, float(seconds))
         self.failures += 1
+        if reason:
+            self.last_error = reason
+
+    @property
+    def rate_limited(self) -> bool:
+        return self.rate_limit_until > time.time()
+
+    def rate_limit(self, seconds: float, reason: str = "") -> None:
+        """Short backoff for upstream throttling (429); not counted as a failure."""
+        self.rate_limit_until = time.time() + max(1.0, float(seconds))
         if reason:
             self.last_error = reason
 
@@ -234,6 +247,9 @@ class Account:
             "in_cooldown": self.in_cooldown,
             "cooldown_seconds_left": (round(self.cooldown_until - time.time(), 1)
                                       if self.in_cooldown else 0),
+            "rate_limited": self.rate_limited,
+            "rate_limit_seconds_left": (round(self.rate_limit_until - time.time(), 1)
+                                        if self.rate_limited else 0),
             "source": self.source,
             "last_error": self.last_error,
             "identity": self.identity_view(),

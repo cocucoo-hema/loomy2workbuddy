@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import threading
 import time
@@ -20,6 +21,17 @@ from .pool import AccountPool, PoolError
 from .upstream import ModelGateway, sse_usage, human_usage
 
 __all__ = ["Gateway", "serve"]
+
+
+def _retry_after_header(headers: Optional[Dict[str, str]]) -> float:
+    """Parse an upstream ``Retry-After`` (seconds form) if present."""
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "retry-after":
+            try:
+                return max(0.0, float(str(value).strip()))
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
 
 
 class Logger:
@@ -115,7 +127,9 @@ class Handler(BaseHTTPRequestHandler):
     gateway: Gateway = None                        # injected by serve()
 
     #: Statuses that implicate the *account* (drop its session / cool it down).
-    ACCOUNT_FAULT = (401, 403, 402, 429)
+    ACCOUNT_FAULT = (401, 403, 402)
+    #: Transient upstream throttling → short backoff, never a 300s account cooldown.
+    RATE_LIMIT = (429,)
     #: Statuses where retrying is pointless (the request itself is wrong).
     FATAL_REQUEST = (400, 404, 422)
 
@@ -154,6 +168,35 @@ class Handler(BaseHTTPRequestHandler):
         self._drain()
         self.close_connection = True
         self._json(status, {"error": {"message": message, "type": kind, "code": status}})
+
+    def _rate_limit_reply(self, retry_after: float = 0.0, data: bytes = b"",
+                          *, anthropic: bool = False) -> None:
+        """Answer 429 + ``Retry-After`` so clients back off instead of hammering."""
+        wait = (float(retry_after or 0.0)
+                or self.gateway.pool.rate_limit_retry_after()
+                or float(self.gateway.cfg.get("rate_limit_cooldown_seconds") or 10))
+        wait = max(1.0, min(wait, 120.0))
+        retry = int(wait + 0.999)
+        payload = None
+        if data:
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except Exception:                           # noqa: BLE001
+                payload = None
+        message = "上游模型服务繁忙，请稍后重试 / upstream rate limited"
+        if anthropic:
+            if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                message = payload["error"].get("message") or message
+            payload = {"type": "error",
+                       "error": {"type": "rate_limit_error", "message": message}}
+        elif isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            err = payload["error"]
+            err.setdefault("type", "rate_limit_error")
+            err.setdefault("code", 429)
+        else:
+            payload = {"error": {"message": message, "type": "rate_limit_error",
+                                 "param": None, "code": 429}}
+        self._json(429, payload, {"Retry-After": retry})
 
     def _drain(self) -> None:
         if self._body_read:
@@ -443,6 +486,10 @@ class Handler(BaseHTTPRequestHandler):
         acc = gw.pool.acquire()
         status, headers, data = gw.models_client.call(
             acc.session, suffix, json.loads(raw.decode("utf-8")) if raw else {})
+        if status in self.RATE_LIMIT:
+            ra = _retry_after_header(headers)
+            gw.pool.report_rate_limit(acc, ra, data[:200].decode("utf-8", "replace"))
+            return self._rate_limit_reply(ra, data)
         if status >= 400:
             gw.pool.report_failure(acc, status, data[:200].decode("utf-8", "replace"))
         else:
@@ -478,15 +525,17 @@ class Handler(BaseHTTPRequestHandler):
 
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
+        pool_wait = 0.0
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
                 break
             tried.append(acc.name)
             started = time.time()
-            status, _hdrs, data = gw.models_client.call(
+            status, headers, data = gw.models_client.call(
                 acc.session, "chat/completions", req, extra)
             if status == 200:
                 try:
@@ -499,7 +548,13 @@ class Handler(BaseHTTPRequestHandler):
                        f"http=200 {human_usage(usage)}")
                 return self._json(200, obj)
             last = (status, data)
-            if status in self.ACCOUNT_FAULT:
+            if status in self.RATE_LIMIT:
+                ra = _retry_after_header(headers)
+                gw.pool.report_rate_limit(acc, ra,
+                                          data[:200].decode("utf-8", "replace"))
+                gw.log(f"[call] {acc.name} {model} http={status} → 上游限流，短暂退避")
+                pool_wait = max(pool_wait, ra)
+            elif status in self.ACCOUNT_FAULT:
                 gw.log(f"[call] {acc.name} {model} http={status} → 账号问题，换账号重试")
                 gw.pool.report_failure(acc, status,
                                        data[:200].decode("utf-8", "replace"))
@@ -510,6 +565,9 @@ class Handler(BaseHTTPRequestHandler):
             if status in self.FATAL_REQUEST:            # not an account problem
                 break
         status, data = last
+        if status in self.RATE_LIMIT or (status == 0 and pool_wait):
+            return self._rate_limit_reply(pool_wait,
+                                          data if status in self.RATE_LIMIT else b"")
         try:
             return self._json(status or 502, json.loads(data.decode("utf-8")))
         except Exception:                               # noqa: BLE001
@@ -521,20 +579,32 @@ class Handler(BaseHTTPRequestHandler):
         model = req.get("model")
         tried: list = []
         conn = resp = None
+        pool_wait = 0.0
+        last_429 = b""
 
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
                 break
             tried.append(acc.name)
             conn, resp = gw.models_client.stream(acc.session, "chat/completions", req, extra)
             if resp.status == 200:
                 break
             data = resp.read()
+            hdrs = dict(resp.getheaders())
             conn.close()
-            if resp.status in self.ACCOUNT_FAULT:
+            if resp.status in self.RATE_LIMIT:
+                ra = _retry_after_header(hdrs)
+                last_429 = data
+                gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
+                       f" → 上游限流，短暂退避")
+                gw.pool.report_rate_limit(acc, ra,
+                                          data[:200].decode("utf-8", "replace"))
+                pool_wait = max(pool_wait, ra)
+            elif resp.status in self.ACCOUNT_FAULT:
                 gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
                        f" → 账号问题，换账号重试")
                 gw.pool.report_failure(acc, resp.status,
@@ -545,6 +615,8 @@ class Handler(BaseHTTPRequestHandler):
             conn = resp = None
 
         if resp is None:
+            if last_429 or pool_wait:
+                return self._rate_limit_reply(pool_wait, last_429)
             return self._error(502, "所有账号都失败了 / all accounts failed",
                                "upstream_error")
         if resp.status != 200:
@@ -605,15 +677,18 @@ class Handler(BaseHTTPRequestHandler):
 
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
+        pool_wait = 0.0
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
                 break
             tried.append(acc.name)
             started = time.time()
-            status, _h, data = gw.models_client.call(acc.session, "chat/completions", payload)
+            status, headers, data = gw.models_client.call(
+                acc.session, "chat/completions", payload)
             if status == 200:
                 obj = json.loads(data.decode("utf-8"))
                 usage = obj.get("usage") or {}
@@ -622,7 +697,14 @@ class Handler(BaseHTTPRequestHandler):
                        f"http=200 {human_usage(usage)}")
                 return self._json(200, anth.openai_to_anthropic(obj, model))
             last = (status, data)
-            if status in self.ACCOUNT_FAULT:
+            if status in self.RATE_LIMIT:
+                ra = _retry_after_header(headers)
+                gw.pool.report_rate_limit(acc, ra,
+                                          data[:200].decode("utf-8", "replace"))
+                gw.log(f"[messages] {acc.name} {model} http={status}"
+                       f" → 上游限流，短暂退避")
+                pool_wait = max(pool_wait, ra)
+            elif status in self.ACCOUNT_FAULT:
                 gw.pool.report_failure(acc, status,
                                        data[:200].decode("utf-8", "replace"))
                 gw.log(f"[messages] {acc.name} {model} http={status} → 账号问题，换账号重试")
@@ -632,6 +714,10 @@ class Handler(BaseHTTPRequestHandler):
             if status in self.FATAL_REQUEST:
                 break
         status, data = last
+        if status in self.RATE_LIMIT or (status == 0 and pool_wait):
+            return self._rate_limit_reply(pool_wait,
+                                          data if status in self.RATE_LIMIT else b"",
+                                          anthropic=True)
         return self._json(status or 502, {
             "type": "error",
             "error": {"type": "api_error",
@@ -641,20 +727,32 @@ class Handler(BaseHTTPRequestHandler):
         gw = self.gateway
         tried: list = []
         conn = resp = None
+        pool_wait = 0.0
+        last_429 = b""
 
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
                 break
             tried.append(acc.name)
             conn, resp = gw.models_client.stream(acc.session, "chat/completions", payload)
             if resp.status == 200:
                 break
             data = resp.read()
+            hdrs = dict(resp.getheaders())
             conn.close()
-            if resp.status in self.ACCOUNT_FAULT:
+            if resp.status in self.RATE_LIMIT:
+                ra = _retry_after_header(hdrs)
+                last_429 = data
+                gw.pool.report_rate_limit(acc, ra,
+                                          data[:200].decode("utf-8", "replace"))
+                gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
+                       f" → 上游限流，短暂退避")
+                pool_wait = max(pool_wait, ra)
+            elif resp.status in self.ACCOUNT_FAULT:
                 gw.pool.report_failure(acc, resp.status,
                                        data[:200].decode("utf-8", "replace"))
                 gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
@@ -665,6 +763,8 @@ class Handler(BaseHTTPRequestHandler):
             conn = resp = None
 
         if resp is None:
+            if last_429 or pool_wait:
+                return self._rate_limit_reply(pool_wait, last_429, anthropic=True)
             return self._json(502, {"type": "error", "error": {
                 "type": "api_error", "message": "all accounts failed"}})
         if resp.status != 200:
@@ -742,6 +842,14 @@ def serve(cfg, *, gateway: Optional[Gateway] = None) -> Gateway:
     gw.log(f"loomy2api 已启动 / listening → http://{cfg['host']}:{cfg['port']}"
            f"  (OpenAI: /v1/chat/completions · Anthropic: /v1/messages)"
            f"  账号 {len(gw.pool.accounts)} 个，可用 {len(gw.pool.usable())} 个")
+
+    def _graceful_term(_signum, _frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _graceful_term)
+    except (ValueError, OSError, AttributeError):        # pragma: no cover
+        pass
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

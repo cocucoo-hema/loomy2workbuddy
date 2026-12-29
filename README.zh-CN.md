@@ -124,6 +124,25 @@ export ANTHROPIC_API_KEY=随便填
 如果配置了 `api_keys`，面板的接口就需要这个 Key（页面本身保持公开，方便你填 Key），
 Key 存在浏览器 localStorage 里。
 
+### 本地配置页（17891）与后台常驻
+
+补全计划版本额外提供了一个本地配置页（`python3 setup_local.py`，仅绑定 `127.0.0.1:17891`），
+用于一键注册/登录、写入 WorkBuddy、积分同步/自动签到和多账号切换。
+
+用 `service.py` 可以把网关 + 配置页以**脱离终端/WorkBuddy 的后台进程**拉起，关掉 WorkBuddy
+或终端都不会停：
+
+```bash
+python3 service.py start      # 启动网关(17890) + 配置页(17891)，并打开页面
+python3 service.py status     # 查看运行状态与 PID
+python3 service.py stop       # 全部停止
+python3 service.py restart    # 重启
+```
+
+配置页右上角有「停止网关 / 启动网关 / 重启 / 停止全部」开关，直接由网页控制；
+网关遇到上游 `429` 会按 `rate_limit_cooldown_seconds`（默认 10 秒）短暂退避并返回
+`Retry-After`，不会再把账号冷却 300 秒或高频重试。
+
 ## 账号设备标识（指纹）
 
 每个账号在**首次登录时**随机生成一套独立设备标识，并绑定写进 `accounts.json`：

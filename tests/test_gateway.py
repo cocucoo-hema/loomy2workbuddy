@@ -11,6 +11,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -219,6 +220,51 @@ class GatewayTestCase(_Harness, unittest.TestCase):
             self.post("/v1/chat/completions", {
                 "model": "fake-model", "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(ctx.exception.code, 402)
+
+    def test_upstream_429_is_short_backoff_with_retry_after(self):
+        """429 = transient upstream throttling: short backoff, Retry-After,
+        and definitely NOT a 300s account cooldown."""
+        self.upstream.reject_with = {"fake-model": (429, "模型服务当前繁忙，请稍候")}
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/v1/chat/completions", {
+                "model": "fake-model", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(ctx.exception.code, 429)
+        retry_after = ctx.exception.headers.get("Retry-After")
+        self.assertIsNotNone(retry_after)
+        self.assertLessEqual(int(retry_after), 60)
+        body = json.loads(ctx.exception.read().decode("utf-8"))
+        self.assertEqual(body["error"]["type"], "rate_limit_error")
+        for acc in self.gateway.pool.accounts:
+            self.assertTrue(acc.rate_limited)
+            self.assertFalse(acc.in_cooldown, "429 must not trigger the 300s cooldown")
+            self.assertEqual(acc.failures, 0)
+            self.assertLess(acc.rate_limit_until - time.time(), 30)
+
+    def test_429_backoff_is_not_hammered_by_client_retries(self):
+        """While every account is in short backoff the gateway answers 429
+        locally instead of sending more requests upstream."""
+        self.upstream.reject_with = {"fake-model": (429, "busy")}
+        payload = {"model": "fake-model",
+                   "messages": [{"role": "user", "content": "x"}]}
+        for _ in range(2):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.post("/v1/chat/completions", payload)
+            self.assertEqual(ctx.exception.code, 429)
+            ctx.exception.read()
+        chat_calls = [c for c in self.upstream.calls
+                      if c["path"].endswith("/chat/completions")]
+        self.assertEqual(len(chat_calls), 2, "one try per account, no hot loop")
+
+    def test_stream_429_returns_retry_after(self):
+        self.upstream.reject_with = {"fake-model": (429, "busy")}
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/v1/chat/completions", {
+                "model": "fake-model", "stream": True,
+                "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(ctx.exception.code, 429)
+        self.assertIsNotNone(ctx.exception.headers.get("Retry-After"))
+        self.assertEqual(json.loads(ctx.exception.read())["error"]["type"],
+                         "rate_limit_error")
 
     def test_stream_falls_back_to_healthy_account(self):
         self.upstream.valid_sessions = ["s2"]

@@ -31,6 +31,7 @@ from loomy2api.crypto import rsa_encrypt
 from loomy2api.onboarding import claim_for_account
 from loomy2api.pool import AccountPool, PoolError
 from loomy2api.server import Logger
+import service as service_ctl
 
 PORT = 17891
 CFG = load_config()
@@ -98,6 +99,8 @@ def account_summary(acc) -> dict:
         status = "已禁用"
     elif acc.in_cooldown:
         status = "冷却中"
+    elif acc.rate_limited:
+        status = "限流退避"
     elif not acc.session_valid:
         status = "无登录态"
     else:
@@ -416,7 +419,30 @@ def api_status() -> dict:
         "synced_at": LAST_SYNC_AT,
         "accounts": accounts,
         "models": models,
+        "service": service_ctl.status(),
     }
+
+
+def api_service_gateway(body: dict) -> dict:
+    action = str(body.get("action") or "").strip().lower()
+    if action == "start":
+        res = service_ctl.start_gateway()
+    elif action == "stop":
+        res = service_ctl.stop_gateway()
+    elif action == "restart":
+        res = service_ctl.restart_gateway()
+    else:
+        raise ValueError("action 只支持 start / stop / restart")
+    STATUS_CACHE["ts"] = 0.0
+    return {"ok": bool(res.get("ok")), "action": action, "result": res,
+            "service": service_ctl.status()}
+
+
+def api_service_stop_all(body: dict | None = None) -> dict:
+    # Respond first, then stop gateway + this page. The service is detached,
+    # so it will not come back by itself — restart with `python3 service.py start`.
+    threading.Timer(0.6, lambda: service_ctl.stop_all()).start()
+    return {"ok": True, "stopping": True}
 
 
 def api_checkin(body: dict) -> dict:
@@ -605,6 +631,22 @@ PAGE = r"""<!DOCTYPE html>
   .badge { display:inline-flex; align-items:center; gap:6px; background:#e8f7ef; color:var(--ok);
            border:1px solid #c5ecd8; border-radius:999px; padding:6px 12px; font-size:12px; font-weight:600; }
   .badge::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--ok); }
+  .svc-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .svc-pill { display:inline-flex; align-items:center; gap:6px; border:1px solid var(--line); background:#fff;
+              border-radius:999px; padding:6px 12px; font-size:12px; font-weight:600; color:var(--muted); }
+  .svc-dot { width:8px; height:8px; border-radius:50%; background:#b9c0d0; flex:0 0 auto; }
+  .svc-pill.on { color:var(--ok); border-color:#c5ecd8; background:#e8f7ef; }
+  .svc-pill.on .svc-dot { background:var(--ok); }
+  .btn.ghost.danger { color:var(--err); border-color:#f0c4c9; }
+  .toast { position:fixed; top:16px; left:50%; transform:translateX(-50%); z-index:99; display:none;
+           padding:10px 16px; border-radius:10px; font-size:13px; font-weight:600; box-shadow:0 6px 24px rgba(27,34,51,.12); }
+  .toast.show { display:block; }
+  .toast.ok { background:#eaf8f1; color:#0f6a47; border:1px solid #c6ebd8; }
+  .toast.err { background:#fdf0f1; color:#b12c3a; border:1px solid #f5ccd1; }
+  .stopped { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center;
+             gap:12px; text-align:center; padding:24px; color:var(--ink); }
+  .stopped h2 { margin:0; font-size:20px; }
+  .stopped code { background:#eef1f8; padding:4px 8px; border-radius:6px; font-size:13px; }
   .grid { display:grid; grid-template-columns:1.05fr .95fr; gap:18px; align-items:start; }
   @media (max-width:820px) { .grid { grid-template-columns:1fr; } }
   .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px 22px;
@@ -689,7 +731,14 @@ PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <header>
     <h1>loomy2workbuddy</h1>
+    <div class="svc-bar">
+      <span class="svc-pill" id="svc-pill"><span class="svc-dot"></span><span id="svc-text">网关检测中…</span></span>
+      <button class="btn ghost" id="btn-gw-toggle" onclick="doToggleGateway()">停止网关</button>
+      <button class="btn ghost" id="btn-gw-restart" onclick="doRestartGateway()">重启</button>
+      <button class="btn ghost danger" id="btn-stop-all" onclick="doStopAll()">停止全部</button>
+    </div>
   </header>
+  <div id="toast" class="toast"></div>
 
   <div class="stat-grid">
     <div class="stat"><div class="k">网关状态</div><div class="v" id="st-gw">检测中…</div></div>
@@ -843,7 +892,7 @@ async function post(path, body) {
   if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
   return d;
 }
-let ALL_MODELS = [], INSTALLED = [], POOL = [], MODE = 'auto', LAST_SYNC = 0, BUSINESS_DATE = '';
+let ALL_MODELS = [], INSTALLED = [], POOL = [], MODE = 'auto', LAST_SYNC = 0, BUSINESS_DATE = '', SVC = {};
 function renderPool(d) {
   POOL = d.accounts || [];
   $('strategy').value = d.strategy || 'balance';
@@ -938,13 +987,64 @@ async function refresh() {
     INSTALLED = wb.installed || [];
     LAST_SYNC = d.synced_at || 0;
     BUSINESS_DATE = d.business_date || '';
+    SVC = d.service || {};
     $('st-gw').textContent = d.gateway_ok ? (d.health_status === 'ok' ? '运行中' : '运行中·待登录') : '未启动';
     $('st-acc').textContent = d.accounts.length;
     const total = d.accounts.reduce((s,a) => s + (typeof a.available === 'number' ? a.available : 0), 0);
     $('st-quota').textContent = d.accounts.length ? total : '—';
+    renderService();
     renderPool(d);
     renderPicks();
   } catch (e) { $('st-gw').textContent = '连接失败'; }
+}
+function renderService() {
+  const g = SVC.gateway || {};
+  const run = !!g.running;
+  $('svc-pill').className = 'svc-pill' + (run ? ' on' : '');
+  $('svc-text').textContent = run ? ('网关运行中' + (g.pid ? ' · PID ' + g.pid : '')) : '网关已停止';
+  $('btn-gw-toggle').textContent = run ? '停止网关' : '启动网关';
+}
+function toast(text, ok) {
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'toast show ' + (ok ? 'ok' : 'err');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.className = 'toast'; }, 3500);
+}
+async function doToggleGateway() {
+  const btn = $('btn-gw-toggle');
+  const action = (SVC.gateway || {}).running ? 'stop' : 'start';
+  btn.disabled = true;
+  toast(action === 'start' ? '正在启动网关…' : '正在停止网关…', true);
+  try {
+    const d = await post('/api/service/gateway', {action});
+    SVC = d.service || SVC;
+    toast(d.ok !== false
+      ? (action === 'start' ? '✓ 网关已启动（后台常驻，关闭 WorkBuddy 也不受影响）' : '✓ 网关已停止')
+      : '✗ 操作未完成，查看 logs/gateway.out', d.ok !== false);
+    await refresh();
+  } catch (e) { toast('✗ ' + e.message, false); }
+  finally { btn.disabled = false; }
+}
+async function doRestartGateway() {
+  const btn = $('btn-gw-restart');
+  btn.disabled = true; toast('正在重启网关…', true);
+  try {
+    const d = await post('/api/service/gateway', {action:'restart'});
+    SVC = d.service || SVC;
+    toast(d.ok !== false ? '✓ 网关已重启' : '✗ 网关重启失败，查看 logs/gateway.out', d.ok !== false);
+    await refresh();
+  } catch (e) { toast('✗ ' + e.message, false); }
+  finally { btn.disabled = false; }
+}
+async function doStopAll() {
+  if (!confirm('确定停止网关和本配置页？停止后需要运行 python3 service.py start 才能重新启动。')) return;
+  try {
+    await post('/api/service/stop-all', {});
+    document.body.innerHTML = '<div class="stopped"><h2>服务已全部停止</h2>'
+      + '<div>重新启动请在项目目录运行 <code>python3 service.py start</code></div></div>';
+  } catch (e) { toast('✗ ' + e.message, false); }
 }
 async function doCheckin() {
   const btn = $('btn-checkin'); btn.disabled = true; clearMsg('pool-out');
@@ -1132,6 +1232,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_workbuddy_status())
             except Exception as exc:
                 return self._error(500, str(exc))
+        if self.path == "/api/service/status":
+            try:
+                return self._json({"ok": True, "service": service_ctl.status()})
+            except Exception as exc:
+                return self._error(500, str(exc))
         return self._error(404, "not found")
 
     def do_POST(self):
@@ -1165,6 +1270,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/checkin": api_checkin,
             "/api/checkin/toggle": api_checkin_toggle,
             "/api/quota/refresh": api_quota_refresh,
+            "/api/service/gateway": api_service_gateway,
+            "/api/service/stop-all": api_service_stop_all,
             "/api/chat": api_chat,
         }
         fn = handlers.get(self.path)

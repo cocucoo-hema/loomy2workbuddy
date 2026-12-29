@@ -81,6 +81,37 @@ class TestPool(unittest.TestCase):
         # a 401 clears the session, so it needs credentials to come back
         self.assertFalse(pool.get("a").session_valid)
 
+    def test_rate_limit_is_short_backoff_and_skips_account(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        acc_a = pool.get("a")
+        acc_a.available, acc_a.last_used = 100, 100
+        pool.get("b").available, pool.get("b").last_used = 50, 200
+        seconds = pool.report_rate_limit(acc_a, 0, "busy")
+        self.assertGreater(seconds, 0)
+        self.assertTrue(acc_a.rate_limited)
+        self.assertFalse(acc_a.in_cooldown)
+        self.assertEqual(acc_a.failures, 0)
+        self.assertNotIn("a", [x.name for x in pool.usable()])
+        self.assertEqual(pool.acquire().name, "b")
+
+    def test_all_rate_limited_raises_with_retry_after(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        pool.report_rate_limit(pool.get("a"), 3, "busy")
+        pool.report_rate_limit(pool.get("b"), 5, "busy")
+        with self.assertRaises(PoolError) as ctx:
+            pool.acquire()
+        self.assertGreater(ctx.exception.retry_after, 0)
+        self.assertLessEqual(ctx.exception.retry_after, 5)
+        self.assertEqual(pool.usable(), [])
+
     def test_exhausted_account_is_skipped(self):
         self._write([
             {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},

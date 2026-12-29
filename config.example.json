@@ -36,6 +36,9 @@
   "identity_mode": "per_account",
   "max_retries": 2,
   "cooldown_seconds": 300,
+  "rate_limit_cooldown_seconds": 10,
+  "auto_checkin": true,
+  "workspace_base": "https://loomy.xunfei.cn",
   "session_renew_before_days": 3,
   "quota_refresh_minutes": 30,
   "sessions_from_client": true

@@ -46,6 +46,9 @@ DEFAULTS: Dict[str, Any] = {
     "strategy": "balance",        # balance | round_robin | lru
     "max_retries": 2,             # extra accounts tried on auth/quota errors
     "cooldown_seconds": 300,
+    #: upstream 429 is transient throttling: short backoff (not 300s),
+    #: honours Retry-After when the upstream sends one
+    "rate_limit_cooldown_seconds": 10,
     "session_renew_before_days": 3,
     "quota_refresh_minutes": 30,
     "auto_checkin": True,         # claim the daily check-in reward automatically
@@ -72,6 +75,7 @@ ENV_MAP = {
     "LOOMY_STRATEGY": "strategy",
     "LOOMY_AUTO_CHECKIN": "auto_checkin",
     "LOOMY_WORKSPACE_BASE": "workspace_base",
+    "LOOMY_RATE_LIMIT_COOLDOWN_SECONDS": "rate_limit_cooldown_seconds",
 }
 
 

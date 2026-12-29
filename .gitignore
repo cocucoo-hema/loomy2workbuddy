@@ -5,6 +5,7 @@ session.json
 credentials.json
 api-key.txt
 logs/
+run/
 *.log
 _decrypt_env.cjs
 
