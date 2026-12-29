@@ -228,7 +228,7 @@ def api_register_send(body: dict) -> dict:
     identity = new_identity(CFG.get("identity_mode", "per_account"))
     payload = AccountClient(CFG).call(
         "/register/phone/sendMsgCode",
-        {"ccode": "86", "phone": phone, "expire": 300}, identity,
+        {"ccode": "86", "phone": phone, "expire": 300}, identity=identity,
     )
     msgid = str(((payload.get("data") if isinstance(payload.get("data"), dict) else payload) or {}).get("msgid") or "")
     if not msgid:
@@ -248,7 +248,8 @@ def api_register_submit(body: dict) -> dict:
     client = AccountClient(CFG)
     checked = client.call(
         "/register/phone/checkCode",
-        {"msgid": pending["msgid"], "mcode": code, "phone": phone}, pending["identity"],
+        {"msgid": pending["msgid"], "mcode": code, "phone": phone},
+        identity=pending["identity"],
     )
     data = checked.get("data") if isinstance(checked.get("data"), dict) else checked
     pukey, rcode = str((data or {}).get("pukey") or ""), str((data or {}).get("rcode") or "")
@@ -257,7 +258,7 @@ def api_register_submit(body: dict) -> dict:
     client.call(
         "/register/phone/submit",
         {"phone": phone, "rcode": rcode, "password": rsa_encrypt(pukey, password)},
-        pending["identity"],
+        identity=pending["identity"],
     )
     got = client.login_by_password(phone, password, pending["identity"])
     pool = make_pool()
@@ -285,7 +286,7 @@ def api_setpwd_send(body: dict) -> dict:
     identity = new_identity(CFG.get("identity_mode", "per_account"))
     payload = AccountClient(CFG).call(
         "/userinfo/findPwdV2/sendMsgCode",
-        {"ccode": "86", "phone": phone, "expire": 300}, identity,
+        {"ccode": "86", "phone": phone, "expire": 300}, identity=identity,
     )
     msgid = str(((payload.get("data") if isinstance(payload.get("data"), dict) else payload) or {}).get("msgid") or "")
     if not msgid:
@@ -305,7 +306,8 @@ def api_setpwd_submit(body: dict) -> dict:
     client = AccountClient(CFG)
     checked = client.call(
         "/userinfo/findPwdV2/checkCode",
-        {"msgid": pending["msgid"], "mcode": code, "phone": phone}, pending["identity"],
+        {"msgid": pending["msgid"], "mcode": code, "phone": phone},
+        identity=pending["identity"],
     )
     data = checked.get("data") if isinstance(checked.get("data"), dict) else checked
     pukey, rcode = str((data or {}).get("pukey") or ""), str((data or {}).get("rcode") or "")
@@ -314,7 +316,7 @@ def api_setpwd_submit(body: dict) -> dict:
     client.call(
         "/userinfo/findPwdV2/submitPwd",
         {"rcode": rcode, "password": rsa_encrypt(pukey, password)},
-        pending["identity"],
+        identity=pending["identity"],
     )
     pool = make_pool()
     name = auto_name(pool, phone)
