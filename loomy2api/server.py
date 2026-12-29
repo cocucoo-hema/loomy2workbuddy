@@ -170,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, {"error": {"message": message, "type": kind, "code": status}})
 
     def _rate_limit_reply(self, retry_after: float = 0.0, data: bytes = b"",
-                          *, anthropic: bool = False) -> None:
+                          *, anthropic: bool = False, message: str = "") -> None:
         """Answer 429 + ``Retry-After`` so clients back off instead of hammering."""
         wait = (float(retry_after or 0.0)
                 or self.gateway.pool.rate_limit_retry_after()
@@ -183,7 +183,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(data.decode("utf-8"))
             except Exception:                           # noqa: BLE001
                 payload = None
-        message = "上游模型服务繁忙，请稍后重试 / upstream rate limited"
+        default_msg = "上游模型服务繁忙，请稍后重试 / upstream rate limited"
+        message = message or default_msg
         if anthropic:
             if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
                 message = payload["error"].get("message") or message
@@ -484,8 +485,17 @@ class Handler(BaseHTTPRequestHandler):
         gw = self.gateway
         raw = self._read_body()
         acc = gw.pool.acquire()
-        status, headers, data = gw.models_client.call(
-            acc.session, suffix, json.loads(raw.decode("utf-8")) if raw else {})
+        try:
+            lease = gw.pool.begin_call(acc)
+        except PoolError as exc:
+            gw.log(f"[warn] {exc}")
+            return self._rate_limit_reply(getattr(exc, "retry_after", 0.0), b"",
+                                          message=str(exc))
+        try:
+            status, headers, data = gw.models_client.call(
+                acc.session, suffix, json.loads(raw.decode("utf-8")) if raw else {})
+        finally:
+            lease.release()
         if status in self.RATE_LIMIT:
             ra = _retry_after_header(headers)
             gw.pool.report_rate_limit(acc, ra, data[:200].decode("utf-8", "replace"))
@@ -526,17 +536,29 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
         pool_wait = 0.0
+        pool_msg = ""
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
                 break
             tried.append(acc.name)
             started = time.time()
-            status, headers, data = gw.models_client.call(
-                acc.session, "chat/completions", req, extra)
+            try:
+                lease = gw.pool.begin_call(acc)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
+                break
+            try:
+                status, headers, data = gw.models_client.call(
+                    acc.session, "chat/completions", req, extra)
+            finally:
+                lease.release()
             if status == 200:
                 try:
                     obj = json.loads(data.decode("utf-8"))
@@ -567,7 +589,8 @@ class Handler(BaseHTTPRequestHandler):
         status, data = last
         if status in self.RATE_LIMIT or (status == 0 and pool_wait):
             return self._rate_limit_reply(pool_wait,
-                                          data if status in self.RATE_LIMIT else b"")
+                                          data if status in self.RATE_LIMIT else b"",
+                                          message=pool_msg)
         try:
             return self._json(status or 502, json.loads(data.decode("utf-8")))
         except Exception:                               # noqa: BLE001
@@ -579,7 +602,9 @@ class Handler(BaseHTTPRequestHandler):
         model = req.get("model")
         tried: list = []
         conn = resp = None
+        lease = None
         pool_wait = 0.0
+        pool_msg = ""
         last_429 = b""
 
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
@@ -588,40 +613,62 @@ class Handler(BaseHTTPRequestHandler):
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
                 break
             tried.append(acc.name)
-            conn, resp = gw.models_client.stream(acc.session, "chat/completions", req, extra)
+            try:
+                lease = gw.pool.begin_call(acc)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
+                lease = None
+                break
+            try:
+                conn, resp = gw.models_client.stream(acc.session, "chat/completions",
+                                                     req, extra)
+            except Exception:
+                lease.release()
+                lease = None
+                raise
             if resp.status == 200:
                 break
+            status_code = resp.status
             data = resp.read()
             hdrs = dict(resp.getheaders())
             conn.close()
-            if resp.status in self.RATE_LIMIT:
+            conn = resp = None
+            lease.release()
+            lease = None
+            if status_code in self.RATE_LIMIT:
                 ra = _retry_after_header(hdrs)
                 last_429 = data
-                gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
+                gw.log(f"[call] {acc.name} {model} stream http={status_code}"
                        f" → 上游限流，短暂退避")
                 gw.pool.report_rate_limit(acc, ra,
                                           data[:200].decode("utf-8", "replace"))
                 pool_wait = max(pool_wait, ra)
-            elif resp.status in self.ACCOUNT_FAULT:
-                gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
+            elif status_code in self.ACCOUNT_FAULT:
+                gw.log(f"[call] {acc.name} {model} stream http={status_code}"
                        f" → 账号问题，换账号重试")
-                gw.pool.report_failure(acc, resp.status,
+                gw.pool.report_failure(acc, status_code,
                                        data[:200].decode("utf-8", "replace"))
             else:
-                gw.log(f"[call] {acc.name} {model} stream http={resp.status}"
+                gw.log(f"[call] {acc.name} {model} stream http={status_code}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
-            conn = resp = None
 
         if resp is None:
+            if lease is not None:
+                lease.release()
             if last_429 or pool_wait:
-                return self._rate_limit_reply(pool_wait, last_429)
+                return self._rate_limit_reply(pool_wait, last_429, message=pool_msg)
             return self._error(502, "所有账号都失败了 / all accounts failed",
                                "upstream_error")
         if resp.status != 200:
             data = resp.read()
             conn.close()
+            if lease is not None:
+                lease.release()
             try:
                 return self._json(resp.status, json.loads(data.decode("utf-8")))
             except Exception:                           # noqa: BLE001
@@ -663,6 +710,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             except Exception:                           # noqa: BLE001
                 pass
+            if lease is not None:
+                lease.release()
 
     # -------------------------------------------------- anthropic messages
 
@@ -678,17 +727,29 @@ class Handler(BaseHTTPRequestHandler):
         tried: list = []
         last: Tuple[int, bytes] = (0, b"")
         pool_wait = 0.0
+        pool_msg = ""
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
                 acc = gw.pool.acquire(exclude=tried)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
                 break
             tried.append(acc.name)
             started = time.time()
-            status, headers, data = gw.models_client.call(
-                acc.session, "chat/completions", payload)
+            try:
+                lease = gw.pool.begin_call(acc)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
+                break
+            try:
+                status, headers, data = gw.models_client.call(
+                    acc.session, "chat/completions", payload)
+            finally:
+                lease.release()
             if status == 200:
                 obj = json.loads(data.decode("utf-8"))
                 usage = obj.get("usage") or {}
@@ -717,7 +778,7 @@ class Handler(BaseHTTPRequestHandler):
         if status in self.RATE_LIMIT or (status == 0 and pool_wait):
             return self._rate_limit_reply(pool_wait,
                                           data if status in self.RATE_LIMIT else b"",
-                                          anthropic=True)
+                                          anthropic=True, message=pool_msg)
         return self._json(status or 502, {
             "type": "error",
             "error": {"type": "api_error",
@@ -727,7 +788,9 @@ class Handler(BaseHTTPRequestHandler):
         gw = self.gateway
         tried: list = []
         conn = resp = None
+        lease = None
         pool_wait = 0.0
+        pool_msg = ""
         last_429 = b""
 
         for _ in range(int(gw.cfg.get("max_retries") or 0) + 1):
@@ -736,40 +799,63 @@ class Handler(BaseHTTPRequestHandler):
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
                 break
             tried.append(acc.name)
-            conn, resp = gw.models_client.stream(acc.session, "chat/completions", payload)
+            try:
+                lease = gw.pool.begin_call(acc)
+            except PoolError as exc:
+                gw.log(f"[warn] {exc}")
+                pool_wait = max(pool_wait, getattr(exc, "retry_after", 0.0))
+                pool_msg = str(exc)
+                lease = None
+                break
+            try:
+                conn, resp = gw.models_client.stream(acc.session, "chat/completions",
+                                                     payload)
+            except Exception:
+                lease.release()
+                lease = None
+                raise
             if resp.status == 200:
                 break
+            status_code = resp.status
             data = resp.read()
             hdrs = dict(resp.getheaders())
             conn.close()
-            if resp.status in self.RATE_LIMIT:
+            conn = resp = None
+            lease.release()
+            lease = None
+            if status_code in self.RATE_LIMIT:
                 ra = _retry_after_header(hdrs)
                 last_429 = data
                 gw.pool.report_rate_limit(acc, ra,
                                           data[:200].decode("utf-8", "replace"))
-                gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
+                gw.log(f"[messages] {acc.name} {model} stream http={status_code}"
                        f" → 上游限流，短暂退避")
                 pool_wait = max(pool_wait, ra)
-            elif resp.status in self.ACCOUNT_FAULT:
-                gw.pool.report_failure(acc, resp.status,
+            elif status_code in self.ACCOUNT_FAULT:
+                gw.pool.report_failure(acc, status_code,
                                        data[:200].decode("utf-8", "replace"))
-                gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
+                gw.log(f"[messages] {acc.name} {model} stream http={status_code}"
                        f" → 账号问题，换账号重试")
             else:
-                gw.log(f"[messages] {acc.name} {model} stream http={resp.status}"
+                gw.log(f"[messages] {acc.name} {model} stream http={status_code}"
                        f" → 上游异常，换账号重试（不冷却该账号）")
-            conn = resp = None
 
         if resp is None:
+            if lease is not None:
+                lease.release()
             if last_429 or pool_wait:
-                return self._rate_limit_reply(pool_wait, last_429, anthropic=True)
+                return self._rate_limit_reply(pool_wait, last_429,
+                                              anthropic=True, message=pool_msg)
             return self._json(502, {"type": "error", "error": {
                 "type": "api_error", "message": "all accounts failed"}})
         if resp.status != 200:
             data = resp.read()
             conn.close()
+            if lease is not None:
+                lease.release()
             return self._json(resp.status, {"type": "error", "error": {
                 "type": "api_error", "message": data[:500].decode("utf-8", "replace")}})
 
@@ -824,6 +910,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             except Exception:                           # noqa: BLE001
                 pass
+            if lease is not None:
+                lease.release()
 
 
 class Server(ThreadingHTTPServer):

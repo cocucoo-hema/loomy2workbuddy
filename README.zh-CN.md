@@ -141,7 +141,23 @@ python3 service.py restart    # 重启
 
 配置页右上角有「停止网关 / 启动网关 / 重启 / 停止全部」开关，直接由网页控制；
 网关遇到上游 `429` 会按 `rate_limit_cooldown_seconds`（默认 10 秒）短暂退避并返回
-`Retry-After`，不会再把账号冷却 300 秒或高频重试。
+`Retry-After`，不会再高频重试。
+
+### 防风控保护（速度与安全平衡）
+
+为避免高频/异常请求触发账号风控或封禁，网关内置以下本地保护（均可在 `config.json` 调整，`0` 表示关闭）：
+
+| 配置项 | 默认 | 作用 |
+|---|---|---|
+| `max_concurrent_per_account` | 2 | 同一账号同时最多 2 个在途请求，其余排队；多账号自动优先选空闲账号 |
+| `min_request_interval_seconds` | 0.4 | 同一账号两次请求发起的最短间隔，避免瞬时突发 |
+| `max_requests_per_minute` | 30 | 每个账号每分钟请求上限，超出直接返回 `429 + Retry-After` |
+| `max_queue_wait_seconds` | 30 | 排队等待上限，避免请求无限挂起 |
+| `login_min_interval_seconds` | 15 | 同一账号两次登录尝试的最短间隔（并发请求不会同时触发多次登录） |
+| `login_backoff_seconds` / `login_max_backoff_seconds` | 20 / 600 | 登录失败指数退避（20s→40s→80s…上限 600s），防止密码错误反复打账号接口 |
+| `rate_limit_cooldown_seconds` | 10 | 上游 429 后的短退避基数，连续 429 温和翻倍并带随机抖动，上限 120s |
+| 页面验证码 | 60s | 同一手机号 60 秒内只能发一次验证码 |
+| 积分同步 | 120s 缓存 | 页面每 30 秒刷新，但真实积分接口最多约 2 分钟请求一次，点「刷新积分」例外 |
 
 ## 账号设备标识（指纹）
 

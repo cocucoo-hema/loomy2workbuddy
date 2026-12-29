@@ -115,6 +115,11 @@ class Account:
     #: transient upstream throttling (HTTP 429) — short backoff, not an
     #: account fault, so it is tracked separately from ``cooldown_until``
     rate_limit_until: float = 0.0
+    rate_limit_strikes: int = 0
+    #: login throttling (prevents hammering the account service on bad creds)
+    login_attempt_at: float = 0.0
+    login_failures: int = 0
+    login_blocked_until: float = 0.0
     last_used: float = 0.0
     requests: int = 0
     points_used: int = 0

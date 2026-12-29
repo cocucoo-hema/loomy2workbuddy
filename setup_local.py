@@ -43,10 +43,20 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 PENDING_SMS: dict[str, dict] = {}
 PENDING_REG: dict[str, dict] = {}
 PENDING_PWD: dict[str, dict] = {}
+SMS_COOLDOWN_SECONDS = 60.0
+SMS_SENT_AT: dict[str, float] = {}
+
+
+def _sms_guard(phone: str) -> None:
+    now = time.time()
+    left = SMS_SENT_AT.get(phone, 0.0) + SMS_COOLDOWN_SECONDS - now
+    if left > 0:
+        raise ValueError(f"验证码发送过于频繁，请 {int(left) + 1} 秒后再试")
+    SMS_SENT_AT[phone] = now
 PHONE_RE = re.compile(r"^1\d{10}$")
 PWD_RE = re.compile(r"^.{6,32}$")
 MAX_BODY = 8192
-STATUS_TTL = 45.0
+STATUS_TTL = 120.0
 STATUS_LOCK = threading.Lock()
 STATUS_CACHE: dict = {"ts": 0.0, "sig": "", "data": None}
 LAST_SYNC_AT = 0.0
@@ -165,6 +175,7 @@ def api_sms(body: dict) -> dict:
     phone = str(body.get("phone") or "").strip()
     if not PHONE_RE.match(phone):
         raise ValueError("请输入 11 位中国大陆手机号")
+    _sms_guard(phone)
     identity = new_identity(CFG.get("identity_mode", "per_account"))
     client = AccountClient(CFG)
     payload = client.send_sms_code(phone, identity)
@@ -213,6 +224,7 @@ def api_register_send(body: dict) -> dict:
     phone = str(body.get("phone") or "").strip()
     if not PHONE_RE.match(phone):
         raise ValueError("请输入 11 位中国大陆手机号")
+    _sms_guard(phone)
     identity = new_identity(CFG.get("identity_mode", "per_account"))
     payload = AccountClient(CFG).call(
         "/register/phone/sendMsgCode",
@@ -269,6 +281,7 @@ def api_setpwd_send(body: dict) -> dict:
     phone = str(body.get("phone") or "").strip()
     if not PHONE_RE.match(phone):
         raise ValueError("请输入 11 位中国大陆手机号")
+    _sms_guard(phone)
     identity = new_identity(CFG.get("identity_mode", "per_account"))
     payload = AccountClient(CFG).call(
         "/userinfo/findPwdV2/sendMsgCode",
@@ -902,7 +915,7 @@ function renderPool(d) {
   $('auto-checkin').checked = d.auto_checkin !== false;
   if (d.synced_at) {
     const t = new Date(d.synced_at * 1000).toLocaleTimeString('zh-CN', {hour12:false});
-    $('sync-time').textContent = '积分同步于 ' + t + ' · 每 20 秒自动刷新';
+    $('sync-time').textContent = '积分同步于 ' + t + ' · 每 30 秒刷新（积分缓存 2 分钟）';
   } else {
     $('sync-time').textContent = '';
   }
@@ -1072,7 +1085,7 @@ async function doToggleCheckin() {
     show('pool-out', '✓ 自动每日签到已' + (d.auto_checkin ? '开启（定时器与启动时自动领取）' : '关闭') + '。', true);
   } catch (e) { show('pool-out', '✗ ' + e.message, false); }
 }
-setInterval(() => { if (!document.hidden) refresh(); }, 20000);
+setInterval(() => { if (!document.hidden) refresh(); }, 30000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 async function doApply() {
   const btn = $('btn-apply'); btn.disabled = true; clearMsg('wb-out');

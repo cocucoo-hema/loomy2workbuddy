@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-from loomy2api.account import Account
+from loomy2api.account import Account, AccountError
 from loomy2api.pool import AccountPool, PoolError
 from tests.support import make_config
 
@@ -111,6 +111,108 @@ class TestPool(unittest.TestCase):
         self.assertGreater(ctx.exception.retry_after, 0)
         self.assertLessEqual(ctx.exception.retry_after, 5)
         self.assertEqual(pool.usable(), [])
+
+    def test_concurrency_limit_and_release(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["max_concurrent_per_account"] = 1
+        self.cfg["max_queue_wait_seconds"] = 0.2
+        self.cfg["min_request_interval_seconds"] = 0
+        self.cfg["max_requests_per_minute"] = 0
+        pool = AccountPool(self.cfg)
+        acc = pool.get("a")
+        lease = pool.begin_call(acc)
+        with self.assertRaises(PoolError) as ctx:
+            pool.begin_call(acc)
+        self.assertGreater(ctx.exception.retry_after, 0)
+        lease.release()
+        pool.begin_call(acc).release()
+        self.assertEqual(pool._slot_active["a"], 0)
+
+    def test_min_request_interval_paces_calls(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["min_request_interval_seconds"] = 0.2
+        self.cfg["max_requests_per_minute"] = 0
+        pool = AccountPool(self.cfg)
+        acc = pool.get("a")
+        pool.begin_call(acc).release()
+        started = time.time()
+        pool.begin_call(acc).release()
+        self.assertGreaterEqual(time.time() - started, 0.15)
+
+    def test_local_requests_per_minute_cap(self):
+        self._write([
+            {"name": "a", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["max_requests_per_minute"] = 2
+        self.cfg["min_request_interval_seconds"] = 0
+        pool = AccountPool(self.cfg)
+        acc = pool.get("a")
+        for _ in range(2):
+            pool.begin_call(acc).release()
+        with self.assertRaises(PoolError) as ctx:
+            pool.begin_call(acc)
+        self.assertGreater(ctx.exception.retry_after, 0)
+
+    def test_login_is_throttled(self):
+        from tests.support import write_accounts
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "loginid": "13800000001", "password": "pw",
+             "session": "stale", "expireAt": int(time.time()) - 10},
+        ])
+        self.cfg["login_min_interval_seconds"] = 60
+        self.cfg["login_backoff_seconds"] = 30
+        pool = AccountPool(self.cfg)
+        fills = []
+
+        class FakeClient:
+            def fill(self, account):
+                fills.append(account.name)
+                account.session = "fresh"
+                account.expire_at = int(time.time()) + 14 * 86400
+                return account
+
+        pool.client = FakeClient()
+        pool.acquire()
+        acc = pool.get("a")
+        acc.session = ""
+        acc.expire_at = 0
+        with self.assertRaises(PoolError) as ctx:
+            pool.acquire()
+        self.assertIn("频繁", str(ctx.exception))
+        self.assertGreater(ctx.exception.retry_after, 0)
+        self.assertEqual(fills, ["a"])
+
+    def test_failed_login_uses_exponential_backoff(self):
+        from tests.support import write_accounts
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "loginid": "13800000001", "password": "wrong",
+             "session": "stale", "expireAt": int(time.time()) - 10},
+        ])
+        self.cfg["login_min_interval_seconds"] = 0
+        self.cfg["login_backoff_seconds"] = 30
+        self.cfg["login_max_backoff_seconds"] = 120
+        pool = AccountPool(self.cfg)
+
+        class FailingClient:
+            calls = 0
+
+            def fill(self, account):
+                FailingClient.calls += 1
+                raise AccountError("bad password", code="LOGIN_FAILED")
+
+        pool.client = FailingClient()
+        with self.assertRaises(AccountError):
+            pool.acquire()
+        with self.assertRaises(PoolError) as ctx:
+            pool.acquire()
+        self.assertIn("退避", str(ctx.exception))
+        self.assertGreater(ctx.exception.retry_after, 0)
+        self.assertEqual(FailingClient.calls, 1)
+        self.assertEqual(pool.get("a").login_failures, 1)
 
     def test_exhausted_account_is_skipped(self):
         self._write([

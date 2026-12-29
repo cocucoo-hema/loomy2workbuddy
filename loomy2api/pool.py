@@ -24,10 +24,12 @@ from __future__ import annotations
 import glob
 import json
 import os
+import random
 import threading
 import time
+from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Deque, Dict, List, Optional, Sequence
 
 from . import constants as C
 from .account import Account, AccountClient, AccountError
@@ -41,6 +43,30 @@ class PoolError(RuntimeError):
     def __init__(self, message: str, retry_after: float = 0.0):
         super().__init__(message)
         self.retry_after = float(retry_after or 0.0)
+
+
+class PoolError(RuntimeError):
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = float(retry_after or 0.0)
+
+
+class CallLease:
+    """Slot returned by :meth:`AccountPool.begin_call`; release when done."""
+
+    __slots__ = ("_pool", "_acc", "_sem", "released")
+
+    def __init__(self, pool: "AccountPool", acc: Account, sem):
+        self._pool = pool
+        self._acc = acc
+        self._sem = sem
+        self.released = False
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        self._pool._release_lease(self._acc, self._sem)
 
 
 class AccountPool:
@@ -58,6 +84,13 @@ class AccountPool:
         self._last_save = 0.0
         self._dirty = False
         self._file = cfg.path("accounts_file", "accounts.json")
+        # -- anti-risk-control guards (all in-process, never persisted) ------
+        self._login_locks: Dict[str, threading.Lock] = {}
+        self._slots: Dict[str, threading.BoundedSemaphore] = {}
+        self._slot_active: Dict[str, int] = {}
+        self._throttle_lock = threading.Lock()
+        self._next_start: Dict[str, float] = {}
+        self._call_times: Dict[str, Deque[float]] = {}
         self.load()
 
     # ------------------------------------------------------------ storage
@@ -232,24 +265,71 @@ class AccountPool:
 
     # ------------------------------------------------------ session keep
 
+    def _login_lock(self, name: str) -> threading.Lock:
+        with self._lock:
+            lock = self._login_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._login_locks[name] = lock
+            return lock
+
+    def _needs_login(self, acc: Account, force: bool, renew_days: float) -> bool:
+        if force or not acc.session_valid:
+            return True
+        return acc.days_left is not None and acc.days_left < renew_days
+
     def ensure_session(self, acc: Account, *, force: bool = False) -> Account:
-        """Log in / refresh the account session when needed."""
+        """Log in / refresh the account session when needed.
+
+        Safety guards (avoid triggering risk control / account lock-out):
+        * one login at a time per account (concurrent requests must not spawn
+          parallel logins);
+        * minimum gap between login attempts (``login_min_interval_seconds``);
+        * exponential backoff after a failed login (``login_backoff_seconds``,
+          capped by ``login_max_backoff_seconds``) instead of hammering the
+          account service with a wrong password.
+        """
         renew_days = float(self.cfg.get("session_renew_before_days") or 3)
-        needs = force or not acc.session_valid
-        if not needs and acc.days_left is not None and acc.days_left < renew_days:
-            needs = True
-            self.log(f"账号 {acc.name} session 剩余 {acc.days_left:.1f} 天，提前续期")
-        if not needs:
+        if not self._needs_login(acc, force, renew_days):
             return acc
         if not (acc.loginid and acc.password):
             raise PoolError(
                 f"账号 {acc.name} 的 session 不可用且没有账号密码，无法自动重登"
                 f"（请在 accounts.json 补 loginid/password，或用 `loomy2api login` 短信登录）")
-        self.client.fill(acc)
-        self.save()
-        self.log(f"账号 {acc.name} 登录成功 userid={acc.userid} "
-                 f"session={acc.session[:8]}… 剩余 {(acc.days_left or 0):.1f} 天")
-        return acc
+        with self._login_lock(acc.name):
+            # another thread may have refreshed the session while we waited
+            if not force and not self._needs_login(acc, False, renew_days):
+                return acc
+            now = time.time()
+            if acc.login_blocked_until > now:
+                wait = acc.login_blocked_until - now
+                raise PoolError(
+                    f"账号 {acc.name} 登录失败退避中，{wait:.0f}s 后再试 / login backoff",
+                    retry_after=wait)
+            min_interval = max(0.0, float(self.cfg.get("login_min_interval_seconds") or 15))
+            gap = (acc.login_attempt_at + min_interval - now) if acc.login_attempt_at else 0.0
+            if gap > 0:
+                raise PoolError(
+                    f"账号 {acc.name} 登录过于频繁，{gap:.0f}s 后再试 / login throttled",
+                    retry_after=gap)
+            acc.login_attempt_at = now
+            try:
+                self.client.fill(acc)
+            except Exception as exc:                    # noqa: BLE001
+                acc.login_failures += 1
+                base = max(1.0, float(self.cfg.get("login_backoff_seconds") or 20))
+                cap = max(base, float(self.cfg.get("login_max_backoff_seconds") or 600))
+                backoff = min(cap, base * (2 ** min(acc.login_failures - 1, 6)))
+                acc.login_blocked_until = time.time() + backoff
+                self.log(f"账号 {acc.name} 登录失败（连续第 {acc.login_failures} 次），"
+                         f"退避 {backoff:.0f}s：{exc}")
+                raise
+            acc.login_failures = 0
+            acc.login_blocked_until = 0.0
+            self.save()
+            self.log(f"账号 {acc.name} 登录成功 userid={acc.userid} "
+                     f"session={acc.session[:8]}… 剩余 {(acc.days_left or 0):.1f} 天")
+            return acc
 
     def refresh_quota(self, acc: Account) -> Account:
         """Refresh one account's points; never raises.
@@ -313,6 +393,12 @@ class AccountPool:
             candidates = recoverable
             self.log("没有健康账号，尝试对现有账号续期/重登")
 
+        if len(candidates) > 1:
+            # prefer an account that is not currently saturated
+            free = [a for a in candidates if self._has_capacity(a)]
+            if free:
+                candidates = free
+
         strategy = str(self.cfg.get("strategy") or "balance").lower()
         if strategy == "round_robin":
             with self._rr_lock:
@@ -328,6 +414,93 @@ class AccountPool:
         acc.last_used = time.time()
         return acc
 
+    # ------------------------------------------------- anti-risk throttling
+
+    def _has_capacity(self, acc: Account) -> bool:
+        limit = int(self.cfg.get("max_concurrent_per_account") or 0)
+        if limit <= 0:
+            return True
+        with self._lock:
+            return self._slot_active.get(acc.name, 0) < limit
+
+    def begin_call(self, acc: Account, *, timeout: Optional[float] = None) -> CallLease:
+        """Reserve a concurrency slot and enforce local pacing / RPM limits.
+
+        * at most ``max_concurrent_per_account`` in-flight calls per account;
+        * at least ``min_request_interval_seconds`` between call starts;
+        * at most ``max_requests_per_minute`` calls per rolling minute;
+        * waits at most ``max_queue_wait_seconds``; otherwise raises PoolError
+          with ``retry_after`` so the caller can answer 429 + Retry-After.
+        """
+        key = acc.name
+        limit = int(self.cfg.get("max_concurrent_per_account") or 0)
+        wait_limit = float(timeout if timeout is not None
+                           else (self.cfg.get("max_queue_wait_seconds") or 30))
+        deadline = time.time() + max(0.0, wait_limit)
+        sem = None
+        if limit > 0:
+            with self._lock:
+                sem = self._slots.get(key)
+                if sem is None:
+                    sem = threading.BoundedSemaphore(limit)
+                    self._slots[key] = sem
+            remaining = max(0.0, deadline - time.time())
+            if not sem.acquire(timeout=remaining):
+                raise PoolError(
+                    f"账号 {key} 并发已满（上限 {limit}），请稍后重试 / busy account",
+                    retry_after=1.0)
+            with self._lock:
+                self._slot_active[key] = self._slot_active.get(key, 0) + 1
+        try:
+            self._reserve_start(acc, deadline)
+        except Exception:
+            self._release_lease(acc, sem)
+            raise
+        return CallLease(self, acc, sem)
+
+    def _release_lease(self, acc: Account, sem) -> None:
+        if sem is None:
+            return
+        with self._lock:
+            self._slot_active[acc.name] = max(0, self._slot_active.get(acc.name, 0) - 1)
+        try:
+            sem.release()
+        except ValueError:                              # pragma: no cover
+            pass
+
+    def _reserve_start(self, acc: Account, deadline: float) -> None:
+        key = acc.name
+        interval = max(0.0, float(self.cfg.get("min_request_interval_seconds") or 0))
+        rpm = int(self.cfg.get("max_requests_per_minute") or 0)
+        now = time.time()
+        with self._throttle_lock:
+            target = now
+            if interval > 0:
+                target = max(now, self._next_start.get(key, 0.0))
+                self._next_start[key] = target + interval
+        if target > now:
+            if target > deadline:
+                raise PoolError(
+                    f"账号 {key} 请求排队超时 / local pacing queue full",
+                    retry_after=max(1.0, target - now))
+            time.sleep(target - now)
+        if rpm > 0:
+            now2 = time.time()
+            with self._throttle_lock:
+                times = self._call_times.get(key)
+                if times is None:
+                    times = deque()
+                    self._call_times[key] = times
+                while times and now2 - times[0] >= 60.0:
+                    times.popleft()
+                if len(times) >= rpm:
+                    wait = max(1.0, times[0] + 60.0 - now2)
+                    raise PoolError(
+                        f"账号 {key} 请求过于频繁（本地保护 {rpm}/分钟），"
+                        f"请 {wait:.0f} 秒后重试 / local rate limit",
+                        retry_after=wait)
+                times.append(now2)
+
     def report_success(self, acc: Account, usage: Optional[Dict] = None) -> None:
         acc.requests += 1
         points = (usage or {}).get("points_consumed")
@@ -337,16 +510,26 @@ class AccountPool:
                 acc.available = max(0, int(acc.available) - int(points))
         acc.last_error = ""
         acc.rate_limit_until = 0.0
+        acc.rate_limit_strikes = 0
         self.save()
 
     def report_rate_limit(self, acc: Account, retry_after: float = 0.0,
                           reason: str = "") -> float:
-        """Upstream said 429 (busy / throttled): short backoff, no long cooldown."""
+        """Upstream said 429 (busy / throttled): short backoff, no long cooldown.
+
+        Consecutive 429s escalate gently (base × 2^strikes, capped) and the
+        wait gets ±15% jitter so multiple clients don't retry in lockstep.
+        """
         default = float(self.cfg.get("rate_limit_cooldown_seconds") or 10)
-        seconds = retry_after if retry_after and retry_after > 0 else default
-        seconds = max(1.0, min(float(seconds), 120.0))
+        if retry_after and retry_after > 0:
+            seconds = float(retry_after)
+        else:
+            seconds = default * (2 ** min(acc.rate_limit_strikes, 2))
+            seconds *= random.uniform(0.85, 1.15)
+        seconds = max(1.0, min(seconds, 120.0))
+        acc.rate_limit_strikes = min(acc.rate_limit_strikes + 1, 5)
         acc.rate_limit(seconds, reason or "HTTP 429 upstream busy")
-        self.log(f"账号 {acc.name} 被上游限流 HTTP 429 → 短暂退避 {seconds:.0f}s"
+        self.log(f"账号 {acc.name} 被上游限流 HTTP 429 → 短暂退避 {seconds:.1f}s"
                  f"（{acc.last_error[:120]}）")
         self.save()
         return seconds

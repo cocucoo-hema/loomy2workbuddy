@@ -320,6 +320,12 @@ def make_config(tmp: Path, upstream: str, **overrides) -> Any:
         "max_retries": 2,
         "cooldown_seconds": 60,
         "log_console": False,
+        # keep tests fast: dedicated tests turn these guards on explicitly
+        "min_request_interval_seconds": 0,
+        "max_requests_per_minute": 0,
+        "login_min_interval_seconds": 0,
+        "login_backoff_seconds": 0.2,
+        "login_max_backoff_seconds": 1,
     })
     cfg.update(overrides)
     return cfg

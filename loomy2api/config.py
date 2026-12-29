@@ -49,6 +49,14 @@ DEFAULTS: Dict[str, Any] = {
     #: upstream 429 is transient throttling: short backoff (not 300s),
     #: honours Retry-After when the upstream sends one
     "rate_limit_cooldown_seconds": 10,
+    #: anti-risk-control local guards (0 disables a guard) -------------------
+    "max_concurrent_per_account": 2,      # in-flight calls per account
+    "min_request_interval_seconds": 0.4,  # spacing between call starts
+    "max_requests_per_minute": 30,        # rolling window cap per account
+    "max_queue_wait_seconds": 30,         # max wait for a slot/pacing token
+    "login_min_interval_seconds": 15,     # min gap between login attempts
+    "login_backoff_seconds": 20,          # exponential backoff base on failure
+    "login_max_backoff_seconds": 600,     # cap for failed-login backoff
     "session_renew_before_days": 3,
     "quota_refresh_minutes": 30,
     "auto_checkin": True,         # claim the daily check-in reward automatically

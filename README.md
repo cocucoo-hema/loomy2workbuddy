@@ -151,6 +151,14 @@ The page header has stop/start/restart controls for the gateway. Upstream `429`
 is treated as transient throttling: short backoff (`rate_limit_cooldown_seconds`,
 default 10s) with `Retry-After` instead of a 300s account cooldown.
 
+Built-in anti-risk-control guards (all configurable in `config.json`, `0` disables):
+per-account in-flight limit `max_concurrent_per_account` (2), request spacing
+`min_request_interval_seconds` (0.4s), rolling cap `max_requests_per_minute` (30),
+queue wait `max_queue_wait_seconds` (30s), single-flight login with
+`login_min_interval_seconds` (15s) and exponential failed-login backoff
+(`login_backoff_seconds` 20s → `login_max_backoff_seconds` 600s), 60s SMS
+cooldown, and a 120s cache for live points sync.
+
 ## Account identity (device fingerprint)
 
 At first login each account is given its own **device identity** and that
