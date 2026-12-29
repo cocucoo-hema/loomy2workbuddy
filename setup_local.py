@@ -220,16 +220,26 @@ def _check_phone_code(phone: str, code: str):
         raise ValueError("请输入短信里的数字验证码")
 
 
+def _acct_call(client, path: str, identity: dict, param: dict) -> dict:
+    """Account-service call with the standard ``{base, param}`` envelope.
+
+    ``AccountClient.call`` posts the JSON body verbatim — the envelope that the
+    official web client adds in its HTTP wrapper must be supplied by us,
+    otherwise the upstream rejects the request with 「参数不合法」.
+    """
+    return client.call(path, {"base": client._base(identity), "param": param},
+                       identity=identity)
+
+
 def api_register_send(body: dict) -> dict:
     phone = str(body.get("phone") or "").strip()
     if not PHONE_RE.match(phone):
         raise ValueError("请输入 11 位中国大陆手机号")
     _sms_guard(phone)
     identity = new_identity(CFG.get("identity_mode", "per_account"))
-    payload = AccountClient(CFG).call(
-        "/register/phone/sendMsgCode",
-        {"ccode": "86", "phone": phone, "expire": 300}, identity=identity,
-    )
+    client = AccountClient(CFG)
+    payload = _acct_call(client, "/register/phone/sendMsgCode", identity,
+                         {"ccode": "86", "phone": phone, "expire": 300})
     msgid = str(((payload.get("data") if isinstance(payload.get("data"), dict) else payload) or {}).get("msgid") or "")
     if not msgid:
         raise RuntimeError("上游未返回 msgid，请重试")
@@ -246,20 +256,14 @@ def api_register_submit(body: dict) -> dict:
         raise ValueError("密码长度需为 6~32 位")
     pending = _pending(PENDING_REG, phone)
     client = AccountClient(CFG)
-    checked = client.call(
-        "/register/phone/checkCode",
-        {"msgid": pending["msgid"], "mcode": code, "phone": phone},
-        identity=pending["identity"],
-    )
+    checked = _acct_call(client, "/register/phone/checkCode", pending["identity"],
+                         {"msgid": pending["msgid"], "mcode": code, "phone": phone})
     data = checked.get("data") if isinstance(checked.get("data"), dict) else checked
     pukey, rcode = str((data or {}).get("pukey") or ""), str((data or {}).get("rcode") or "")
     if not pukey or not rcode:
         raise RuntimeError("验证码校验未返回加密参数，请重新获取验证码")
-    client.call(
-        "/register/phone/submit",
-        {"phone": phone, "rcode": rcode, "password": rsa_encrypt(pukey, password)},
-        identity=pending["identity"],
-    )
+    _acct_call(client, "/register/phone/submit", pending["identity"],
+               {"phone": phone, "rcode": rcode, "password": rsa_encrypt(pukey, password)})
     got = client.login_by_password(phone, password, pending["identity"])
     pool = make_pool()
     name = auto_name(pool, phone)
@@ -284,10 +288,9 @@ def api_setpwd_send(body: dict) -> dict:
         raise ValueError("请输入 11 位中国大陆手机号")
     _sms_guard(phone)
     identity = new_identity(CFG.get("identity_mode", "per_account"))
-    payload = AccountClient(CFG).call(
-        "/userinfo/findPwdV2/sendMsgCode",
-        {"ccode": "86", "phone": phone, "expire": 300}, identity=identity,
-    )
+    client = AccountClient(CFG)
+    payload = _acct_call(client, "/userinfo/findPwdV2/sendMsgCode", identity,
+                         {"ccode": "86", "phone": phone, "expire": 300})
     msgid = str(((payload.get("data") if isinstance(payload.get("data"), dict) else payload) or {}).get("msgid") or "")
     if not msgid:
         raise RuntimeError("上游未返回 msgid，请重试")
@@ -304,20 +307,14 @@ def api_setpwd_submit(body: dict) -> dict:
         raise ValueError("密码长度需为 6~32 位")
     pending = _pending(PENDING_PWD, phone)
     client = AccountClient(CFG)
-    checked = client.call(
-        "/userinfo/findPwdV2/checkCode",
-        {"msgid": pending["msgid"], "mcode": code, "phone": phone},
-        identity=pending["identity"],
-    )
+    checked = _acct_call(client, "/userinfo/findPwdV2/checkCode", pending["identity"],
+                         {"msgid": pending["msgid"], "mcode": code, "phone": phone})
     data = checked.get("data") if isinstance(checked.get("data"), dict) else checked
     pukey, rcode = str((data or {}).get("pukey") or ""), str((data or {}).get("rcode") or "")
     if not pukey or not rcode:
         raise RuntimeError("验证码校验未返回加密参数，请重新获取验证码")
-    client.call(
-        "/userinfo/findPwdV2/submitPwd",
-        {"rcode": rcode, "password": rsa_encrypt(pukey, password)},
-        identity=pending["identity"],
-    )
+    _acct_call(client, "/userinfo/findPwdV2/submitPwd", pending["identity"],
+               {"rcode": rcode, "password": rsa_encrypt(pukey, password)})
     pool = make_pool()
     name = auto_name(pool, phone)
     acc = pool.get(name)
