@@ -139,6 +139,8 @@ python3 service.py stop       # 全部停止
 python3 service.py restart    # 重启
 ```
 
+macOS 也可以直接**双击**项目目录里的 `start.command` 启动、`stop.command` 停止（会自动调用上面的命令）。
+
 配置页右上角有「停止网关 / 启动网关 / 重启 / 停止全部」开关，直接由网页控制；
 网关遇到上游 `429` 会按 `rate_limit_cooldown_seconds`（默认 10 秒）短暂退避并返回
 `Retry-After`，不会再高频重试。

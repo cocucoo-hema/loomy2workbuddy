@@ -147,6 +147,9 @@ python3 service.py stop
 python3 service.py restart
 ```
 
+On macOS you can also double-click `start.command` / `stop.command` in the
+project folder instead of typing the commands.
+
 The page header has stop/start/restart controls for the gateway. Upstream `429`
 is treated as transient throttling: short backoff (`rate_limit_cooldown_seconds`,
 default 10s) with `Retry-After` instead of a 300s account cooldown.
