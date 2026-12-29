@@ -60,6 +60,7 @@ DEFAULTS: Dict[str, Any] = {
     "session_renew_before_days": 3,
     "quota_refresh_minutes": 30,
     "auto_checkin": True,         # claim the daily check-in reward automatically
+    "checkin_retry_seconds": 1800,  # after a rejected claim, don't auto-retry for 30 min
     "workspace_base": "https://loomy.xunfei.cn",
     "sessions_from_client": True, # also honour the desktop client's session
     "client_root": "",            # override the client's data dir (tests)

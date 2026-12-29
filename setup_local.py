@@ -127,8 +127,11 @@ def account_summary(acc) -> dict:
         "quota_updated_at": acc.quota_updated_at,
         "daily_checkin_status": acc.daily_checkin_status,
         "daily_checkin_date": acc.daily_checkin_date,
+        "daily_checkin_amount": acc.daily_checkin_amount,
+        "daily_checkin_error": acc.daily_checkin_error,
         "daily_checkin": ({"status": acc.daily_checkin_status,
-                           "businessDate": acc.daily_checkin_date}
+                           "businessDate": acc.daily_checkin_date,
+                           "amount": acc.daily_checkin_amount}
                           if acc.daily_checkin_status else {}),
         "has_password": bool(acc.password),
     }
@@ -362,7 +365,8 @@ def _config_sig() -> str:
     return "|".join(parts)
 
 
-def sync_live_accounts(*, force: bool = False, checkin: bool = False) -> list:
+def sync_live_accounts(*, force: bool = False, checkin: bool = False,
+                       force_claim: bool = False) -> list:
     """Refresh real-time points (and optionally daily check-in) for all accounts.
 
     Results are cached briefly so the 20s UI auto-refresh does not hammer the
@@ -383,7 +387,8 @@ def sync_live_accounts(*, force: bool = False, checkin: bool = False) -> list:
                 continue
             try:
                 if want_checkin:
-                    res = checkin_account(pool, acc, log=lambda *a: None)
+                    res = checkin_account(pool, acc, force=force_claim,
+                                          log=lambda *a: None)
                     if not res.get("ok"):
                         pool.refresh_quota(acc)
                 else:
@@ -393,6 +398,9 @@ def sync_live_accounts(*, force: bool = False, checkin: bool = False) -> list:
                     acc.available = info["available"]
                     acc.daily_checkin_status = str(info["daily_checkin"].get("status") or "")
                     acc.daily_checkin_date = str(info["daily_checkin"].get("businessDate") or "")
+                    acc.daily_checkin_amount = int(info["daily_checkin"].get("amount") or 0)
+                    if acc.daily_checkin_status != "available":
+                        acc.daily_checkin_error = ""
                     if info["balance"] is not None:
                         acc.quota_updated_at = int(time.time())
                 changed = True
@@ -458,17 +466,25 @@ def api_service_stop_all(body: dict | None = None) -> dict:
 
 
 def api_checkin(body: dict) -> dict:
-    accounts = sync_live_accounts(force=True, checkin=True)
+    accounts = sync_live_accounts(force=True, checkin=True, force_claim=True)
     claimed = sum(1 for a in accounts
                   if a.get("daily_checkin_status") == "claimed"
                   and a.get("daily_checkin_date") == business_date_now())
     amount = sum(a.get("daily_balance") or 0 for a in accounts
                  if a.get("daily_checkin_status") == "claimed"
                  and a.get("daily_checkin_date") == business_date_now())
+    rejected = [
+        {"name": a.get("name"), "label": a.get("label") or a.get("name"),
+         "message": a.get("daily_checkin_error")}
+        for a in accounts
+        if a.get("daily_checkin_error")
+        and a.get("daily_checkin_status") == "available"
+    ]
     return {
         "ok": True,
         "claimed_today": claimed,
         "daily_points": amount,
+        "rejected": rejected,
         "accounts": accounts,
         "business_date": business_date_now(),
     }
@@ -736,6 +752,7 @@ PAGE = r"""<!DOCTYPE html>
   .ck-tag { display:inline-block; font-size:11px; font-weight:600; padding:2px 7px; border-radius:999px; }
   .ck-tag.claimed { background:#e8f7ef; color:var(--ok); }
   .ck-tag.available { background:#fff4e0; color:#b96a00; }
+  .ck-tag.rejected { background:#fdf0f1; color:#b12c3a; }
   .pool-quota-sub { display:block; font-size:11px; color:var(--muted); }
 </style>
 </head>
@@ -881,6 +898,10 @@ PAGE = r"""<!DOCTYPE html>
 </div>
 <script>
 const $ = id => document.getElementById(id);
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function show(id, text, ok) {
   const el = $(id); el.textContent = text; el.className = 'msg show ' + (ok ? 'ok' : 'err');
 }
@@ -925,11 +946,18 @@ function renderPool(d) {
     ? POOL.map(a => {
         const ck = a.daily_checkin || {};
         const isToday = ck.businessDate === d.business_date;
+        const ckErr = (a.daily_checkin_error || '').trim();
         const ckHtml = ck.status === 'claimed' && isToday
           ? '<span class="ck-tag claimed">✓ 已签到</span>'
           : (ck.status === 'available'
-              ? '<span class="ck-tag available">可签到 +' + (ck.amount || '') + '</span>'
-              : '<span style="color:#8a93a8">—</span>');
+              ? (ckErr
+                  ? '<span class="ck-tag rejected" title="' + esc(ckErr) + '">暂不可领'
+                    + (ck.amount ? ' +' + ck.amount : '') + '</span>'
+                    + '<span class="pool-quota-sub">' + esc(ckErr) + '</span>'
+                  : '<span class="ck-tag available">可签到 +' + (ck.amount || '') + '</span>')
+              : (ckErr
+                  ? '<span style="color:#8a93a8">' + esc(ckErr) + '</span>'
+                  : '<span style="color:#8a93a8">—</span>'));
         const quotaHtml = a.available != null
           ? '<b>' + a.available + '</b><span class="pool-quota-sub">' + (a.balance ?? '—')
               + ' + ' + (a.daily_balance ?? '—') + '</span>'
@@ -1062,8 +1090,14 @@ async function doCheckin() {
   const btn = $('btn-checkin'); btn.disabled = true; clearMsg('pool-out');
   try {
     const d = await post('/api/checkin', {});
-    show('pool-out', '✓ 签到检查完成：今日已签到 ' + d.claimed_today + ' 个账号，每日积分合计 '
-      + d.daily_points + '。', true);
+    let msg = '✓ 签到检查完成：今日已签到 ' + d.claimed_today + ' 个账号，每日积分合计 '
+      + d.daily_points + '。';
+    if (d.rejected && d.rejected.length) {
+      msg += ' ' + d.rejected.map(r => (r.label || r.name) + '：' + r.message).join('；');
+      show('pool-out', msg, false);
+    } else {
+      show('pool-out', msg, true);
+    }
     await refresh();
   } catch (e) { show('pool-out', '✗ ' + e.message, false); }
   finally { btn.disabled = false; }

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import time
 from typing import Any, Dict, Optional
 
 from .httpc import request
@@ -108,11 +109,27 @@ def daily_checkin(session: str, cfg, business_date: Optional[str] = None) -> Dic
     }
 
 
+def friendly_claim_error(message: str) -> str:
+    """Translate upstream reward error codes into clear Chinese messages."""
+    if "FREE_REWARD_REJECTED" in message:
+        return "当前账号暂不满足领取条件"
+    if "FREE_REWARD_VERIFICATION_REQUIRED" in message:
+        return "需要安全验证（请在 Loomy 客户端中领取）"
+    if ("FREE_REWARD_VERIFICATION_INVALID" in message
+            or "FREE_REWARD_VERIFICATION_CANCELLED" in message):
+        return "安全验证未通过或已过期"
+    if "FREE_REWARD_VERIFICATION_UNAVAILABLE" in message:
+        return "安全验证服务暂时不可用，请稍后重试"
+    return message
+
+
 def checkin_account(pool, account, *, force: bool = False, log=None) -> Dict[str, Any]:
     """Refresh live points and auto-claim today's check-in for one account.
 
     Never raises for business/network failures — returns a result dict so the
-    gateway keeper, CLI and local setup page all degrade gracefully.
+    gateway keeper, CLI and local setup page all degrade gracefully.  A rejected
+    claim (e.g. ``FREE_REWARD_REJECTED``) is remembered and not retried by the
+    automatic loops for ``checkin_retry_seconds`` (manual force retries once).
     """
     emit = log or (lambda _msg: None)
     result: Dict[str, Any] = {"name": account.name, "ok": False, "claimed": False,
@@ -136,13 +153,23 @@ def checkin_account(pool, account, *, force: bool = False, log=None) -> Dict[str
     })
     card = summary["daily_checkin"]
     today = business_date_now()
+    account.daily_checkin_amount = int(card.get("amount") or 0)
     should_claim = (
         card.get("status") == "available"
         and (not card.get("businessDate") or card.get("businessDate") <= today)
     )
-    if force or should_claim:
+    retry_seconds = float(pool.cfg.get("checkin_retry_seconds") or 1800)
+    recent_fail = (bool(account.daily_checkin_error)
+                   and (time.time() - account.daily_checkin_tried_at) < retry_seconds)
+    if not should_claim:
+        account.daily_checkin_error = ""
+    if should_claim and (force or not recent_fail):
+        account.daily_checkin_tried_at = time.time()
         try:
             claimed = daily_checkin(account.session, pool.cfg, today)
+            account.daily_checkin_error = ""
+            account.daily_checkin_amount = int(claimed.get("amount")
+                                               or account.daily_checkin_amount)
             result.update({
                 "claimed": claimed["claimed"],
                 "amount": claimed["amount"],
@@ -153,6 +180,9 @@ def checkin_account(pool, account, *, force: bool = False, log=None) -> Dict[str
                 emit(f"[签到] {account.name} 已领取每日签到 +{claimed['amount']} 积分")
             # Re-read summary so the returned balance reflects the reward.
             summary = points_summary(account.session, pool.cfg)
+            card = summary["daily_checkin"]
+            account.daily_checkin_amount = int(card.get("amount")
+                                               or account.daily_checkin_amount)
             result.update({
                 "balance": summary["balance"],
                 "daily_balance": summary["daily_balance"],
@@ -161,8 +191,15 @@ def checkin_account(pool, account, *, force: bool = False, log=None) -> Dict[str
                 "status": str(summary["daily_checkin"].get("status") or ""),
             })
         except CheckinError as exc:
+            friendly = friendly_claim_error(str(exc))
+            account.daily_checkin_error = friendly
             result["claim_error"] = str(exc)
-            emit(f"[签到] {account.name} 签到失败：{exc}")
+            result["claim_error_friendly"] = friendly
+            emit(f"[签到] {account.name} 签到失败：{friendly}（{exc}）")
+    elif should_claim and recent_fail:
+        # already rejected recently: don't hammer the reward endpoint
+        result["claim_error"] = account.daily_checkin_error
+        result["claim_error_friendly"] = account.daily_checkin_error
 
     account.balance = result.get("balance")
     account.daily_balance = result.get("daily_balance")
@@ -170,6 +207,5 @@ def checkin_account(pool, account, *, force: bool = False, log=None) -> Dict[str
     account.daily_checkin_status = result.get("status") or ""
     account.daily_checkin_date = str(result.get("daily_checkin", {}).get("businessDate") or "")
     if result.get("balance") is not None:
-        import time
         account.quota_updated_at = int(time.time())
     return result

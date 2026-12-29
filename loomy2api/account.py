@@ -109,6 +109,11 @@ class Account:
     quota_updated_at: int = 0
     daily_checkin_status: str = ""
     daily_checkin_date: str = ""
+    daily_checkin_amount: int = 0
+    daily_checkin_error: str = ""
+    #: unix seconds of the last claim attempt (persisted so the retry throttle
+    #: survives process restarts and page reloads)
+    daily_checkin_tried_at: float = 0.0
 
     # runtime state (never persisted)
     cooldown_until: float = 0.0
@@ -179,6 +184,10 @@ class Account:
             quota_updated_at=int(raw.get("quotaUpdatedAt") or raw.get("quota_updated_at") or 0),
             daily_checkin_status=str(raw.get("dailyCheckInStatus") or raw.get("daily_checkin_status") or ""),
             daily_checkin_date=str(raw.get("dailyCheckInDate") or raw.get("daily_checkin_date") or ""),
+            daily_checkin_amount=int(raw.get("dailyCheckInAmount") or raw.get("daily_checkin_amount") or 0),
+            daily_checkin_error=str(raw.get("dailyCheckInError") or raw.get("daily_checkin_error") or ""),
+            daily_checkin_tried_at=float(raw.get("dailyCheckInTriedAt")
+                                         or raw.get("daily_checkin_tried_at") or 0.0),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -212,6 +221,12 @@ class Account:
             out["dailyCheckInStatus"] = self.daily_checkin_status
         if self.daily_checkin_date:
             out["dailyCheckInDate"] = self.daily_checkin_date
+        if self.daily_checkin_amount:
+            out["dailyCheckInAmount"] = self.daily_checkin_amount
+        if self.daily_checkin_error:
+            out["dailyCheckInError"] = self.daily_checkin_error
+        if self.daily_checkin_tried_at:
+            out["dailyCheckInTriedAt"] = int(self.daily_checkin_tried_at)
         return out
 
     def identity_view(self) -> Dict[str, Any]:
@@ -246,6 +261,8 @@ class Account:
             "quota_updated_at": self.quota_updated_at,
             "daily_checkin_status": self.daily_checkin_status,
             "daily_checkin_date": self.daily_checkin_date,
+            "daily_checkin_amount": self.daily_checkin_amount,
+            "daily_checkin_error": self.daily_checkin_error,
             "requests": self.requests,
             "points_used": self.points_used,
             "failures": self.failures,

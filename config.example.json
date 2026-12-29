@@ -46,6 +46,8 @@
   "login_backoff_seconds": 20,
   "login_max_backoff_seconds": 600,
   "auto_checkin": true,
+  "_checkin_retry": "签到被上游拒绝后，自动重试的冷却秒数（避免反复触发风控）",
+  "checkin_retry_seconds": 1800,
   "workspace_base": "https://loomy.xunfei.cn",
   "session_renew_before_days": 3,
   "quota_refresh_minutes": 30,
